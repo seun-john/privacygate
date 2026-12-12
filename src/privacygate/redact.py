@@ -139,13 +139,15 @@ PATTERNS: list[tuple[str, str, int]] = [
 
 # Country codes: 1 and 7 are one digit, these are two digits, and the rest are three digits
 # starting with one of `_CC3_PREFIXES`. Other prefixes (28, 80, 83, 89 ...) are not in use.
-_CC2 = frozenset(
-    "20 27 30 31 32 33 34 36 39 40 41 43 44 45 46 47 48 49 51 52 53 54 55 56 57 58 "
-    "60 61 62 63 64 65 66 81 82 84 86 90 91 92 93 94 95 98".split()
-)
-_CC3_PREFIXES = frozenset(
-    "21 22 23 24 25 26 29 35 37 38 42 50 59 67 68 69 85 87 88 96 97 99".split()
-)
+_CC2 = frozenset({
+    "20", "27", "30", "31", "32", "33", "34", "36", "39", "40", "41", "43", "44", "45", "46",
+    "47", "48", "49", "51", "52", "53", "54", "55", "56", "57", "58", "60", "61", "62", "63",
+    "64", "65", "66", "81", "82", "84", "86", "90", "91", "92", "93", "94", "95", "98",
+})  # fmt: skip
+_CC3_PREFIXES = frozenset({
+    "21", "22", "23", "24", "25", "26", "29", "35", "37", "38", "42", "50", "59", "67", "68",
+    "69", "85", "87", "88", "96", "97", "99",
+})  # fmt: skip
 
 
 def _plausible_phone(value: str) -> bool:
