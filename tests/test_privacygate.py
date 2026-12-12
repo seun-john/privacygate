@@ -298,7 +298,8 @@ def test_min_coverage_and_the_summary_line(
     assert "coverage: decided 1 of 1 values" in capsys.readouterr().err
     clean = tmp_path / "clean.json"
     clean.write_text(json.dumps({"text": "nothing"}), encoding="utf-8")
-    assert main(["scan", str(clean), "--min-coverage", "1"]) == 3  # nothing was examined
+    # Nothing found and no digit runs left: nothing is in doubt, so it passes (review bug 8).
+    assert main(["scan", str(clean), "--min-coverage", "1"]) == 0
     assert main(["scan", str(clean)]) == 0
 
 

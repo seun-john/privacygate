@@ -24,6 +24,8 @@ class Command:
     func(args, data) returns a report dict. `data` is the parsed JSON input, or None when
     `takes_input` is False. `ok` lists the finding statuses that do not count as a problem
     under --strict. `protect` names options whose paths must never be overwritten by output.
+    `outputs` names options the command writes to; every output path (these, -o and --html)
+    must differ from every other and from every input.
     """
 
     func: Callable[[argparse.Namespace, Any], dict[str, Any]]
@@ -32,6 +34,7 @@ class Command:
     takes_input: bool = True
     options: list[tuple[tuple[str, ...], dict[str, Any]]] = field(default_factory=list)
     protect: tuple[str, ...] = ()
+    outputs: tuple[str, ...] = ()
 
 
 def render_html(result: dict[str, Any]) -> str:
@@ -83,7 +86,7 @@ def run(
             type=float,
             metavar="PCT",
             help="exit 3 if fewer than PCT percent of items could be judged and nothing "
-            "else failed (a --strict failure still exits 1)",
+            "else failed (a --strict failure still exits 1); a text with no items passes",
         )
         for flags, kwargs in spec.options:
             sub.add_argument(*flags, **kwargs)
@@ -100,7 +103,8 @@ def run(
             value = getattr(args, attr, None)
             if value:
                 protected.add(Path(value).resolve())
-        outputs = [Path(p).resolve() for p in (args.output, args.html) if p]
+        named = [args.output, args.html] + [getattr(args, a, None) for a in spec.outputs]
+        outputs = [Path(p).resolve() for p in named if p]
         if len(set(outputs)) != len(outputs) or any(p in protected for p in outputs):
             raise InputError("Output paths collide with an input, database, archive or each other")
         result = spec.func(args, data)
@@ -120,10 +124,10 @@ def run(
             return 1
         if args.min_coverage is not None and block:
             share = decided_share(block)
-            if share is None or share < args.min_coverage:
-                shown = "no items" if share is None else f"{share:g}% decided"
+            # No items means nothing was found and nothing was left in doubt, so it passes.
+            if share is not None and share < args.min_coverage:
                 print(
-                    f"Coverage {shown} is below --min-coverage {args.min_coverage:g}.",
+                    f"Coverage {share:g}% decided is below --min-coverage {args.min_coverage:g}.",
                     file=sys.stderr,
                 )
                 return 3
