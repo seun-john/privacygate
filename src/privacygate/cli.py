@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
 from .core import InputError, coverage, finding, load, report, require
-from .redact import NO_ALLOW, Allow, redact_allowing, restore
+from .redact import NO_ALLOW, Allow, redact_allowing, restore_report, unrecognised_numbers
 from .runner import Command, main_wrapper, run
 
 MAX_BYTES = 10 * 1024 * 1024
@@ -33,10 +35,23 @@ def _build_allow(role_addresses: bool, patterns: list[Any]) -> Allow:
     return Allow(role_addresses=bool(role_addresses), patterns=tuple(p.strip() for p in patterns))
 
 
+def _write_private(path: Path, text: str) -> None:
+    """Write a file only its owner can read (the mapping holds the original secrets)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        if hasattr(os, "fchmod"):
+            os.fchmod(handle.fileno(), 0o600)  # an existing file keeps its old mode otherwise
+        handle.write(text)
+
+
 def _summarise(
-    text: str, terms: list[str], allow: Allow = NO_ALLOW
+    text: str, terms: list[str], allow: Allow = NO_ALLOW, term_substrings: bool = False
 ) -> tuple[dict[str, Any], str, dict[str, str]]:
-    clean, mapping, kept = redact_allowing(text, terms, allow)
+    clean, mapping, kept = redact_allowing(text, terms, allow, term_substrings=term_substrings)
+    # Digit runs still in the output are where a missed ID or account would be. They are
+    # counted (never shown) so the coverage block says something a reader can act on.
+    left = unrecognised_numbers(clean)
     kinds: dict[str, int] = {}
     for placeholder in mapping:
         kind = placeholder[1:].rsplit("_", 1)[0]
@@ -53,17 +68,21 @@ def _summarise(
                 "Pattern screening is incomplete; read the output before sharing it.",
                 distinct_values=len(mapping),
                 by_kind=kinds,
+                numbers_left_in_text=left,
                 **extra,
             )
         ],
         coverage=coverage(
             "values",
+            len(mapping) + left,
             len(mapping),
-            len(mapping),
+            reasons={"number_left_in_text": left},
             suppressed=sum(kept.values()),
             notes=[
                 "only patterned values were looked for; names, addresses and other free text "
-                "are found only if listed as confidential terms"
+                "are found only if listed as confidential terms",
+                "undecided items are runs of 7 or more digits left in the text; check that "
+                "none of them is an ID, account or phone number",
             ],
         ),
         scope="pattern matching only; names and addresses need explicit confidential terms",
@@ -93,17 +112,28 @@ def _redact_file(args: argparse.Namespace, data: Any) -> dict[str, Any]:
     if args.allow_file:
         patterns += [t for t in _read_text(args.allow_file).splitlines() if t.strip()]
     allow = _build_allow(args.allow_role_addresses, patterns)
+    # The runner has already refused -r, --mapping-out, -o and --html paths that equal the
+    # input, a terms or allow file, or each other, so the originals cannot land in the
+    # "redacted" file and no output can replace the input.
     target = Path(args.redacted_out)
-    if target.resolve() == Path(args.file).resolve():
-        raise InputError("--redacted-out must not overwrite the input file")
-    result, clean, mapping = _summarise(_read_text(args.file), terms, allow)
+    result, clean, mapping = _summarise(
+        _read_text(args.file), terms, allow, bool(args.term_substrings)
+    )
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(clean, encoding="utf-8", newline="\n")
     result["redacted_file"] = str(target)
     if args.mapping_out:
-        Path(args.mapping_out).write_text(json.dumps(mapping, indent=2) + "\n", encoding="utf-8")
-        result["mapping_file"] = str(args.mapping_out)
-        result["warning"] = "The mapping file contains the original confidential values."
+        mapping_path = Path(args.mapping_out)
+        _write_private(mapping_path, json.dumps(mapping, indent=2) + "\n")
+        result["mapping_file"] = str(mapping_path)
+        warning = "The mapping file contains the original confidential values."
+        if mapping_path.resolve().parent == target.resolve().parent:
+            warning += (
+                " It is in the same folder as the redacted file; move it away before you "
+                "upload or share that folder."
+            )
+            print(f"Warning: {warning}", file=sys.stderr)
+        result["warning"] = warning
     return result
 
 
@@ -114,13 +144,28 @@ def _restore_file(args: argparse.Namespace, data: Any) -> dict[str, Any]:
     ):
         raise InputError("The mapping must be a JSON object of placeholder to original text")
     target = Path(args.restored_out)
-    if target.resolve() in {Path(args.file).resolve(), Path(args.mapping).resolve()}:
-        raise InputError("--restored-out must not overwrite an input file")
-    text = restore(_read_text(args.file), mapping)
+    text, left, unused = restore_report(_read_text(args.file), mapping)
+    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding="utf-8", newline="\n")
+    if left:
+        status = "PLACEHOLDERS_LEFT"
+        message = (
+            "Some placeholders are not in the mapping and were left in the text; "
+            "the AI may have renumbered or invented them."
+        )
+    else:
+        status, message = "RESTORED", "Placeholders replaced from the mapping."
     return report(
         "PrivacyGate",
-        [finding("RESTORED", "Placeholders replaced from the mapping.", restored_file=str(target))],
+        [
+            finding(
+                status,
+                message,
+                restored_file=str(target),
+                left_in_text=left,
+                unused_mapping_entries=unused,
+            )
+        ],
     )
 
 
@@ -139,6 +184,14 @@ COMMANDS = {
             ),
             (("--term", "-t"), {"action": "append", "help": "confidential term (repeatable)"}),
             (("--terms-file",), {"help": "file with one confidential term per line"}),
+            (
+                ("--term-substrings",),
+                {
+                    "action": "store_true",
+                    "help": "also match terms inside longer words (by default 'Ade' does not "
+                    "match 'Adeyemi')",
+                },
+            ),
             (
                 ("--allow-role-addresses",),
                 {
@@ -161,6 +214,8 @@ COMMANDS = {
                 {"help": "save placeholder-to-original mapping (contains secrets)"},
             ),
         ],
+        protect=("file", "terms_file", "allow_file"),
+        outputs=("redacted_out", "mapping_out"),
     ),
     "restore": Command(
         _restore_file,
@@ -173,6 +228,7 @@ COMMANDS = {
             (("--restored-out", "-r"), {"required": True, "help": "where to write the result"}),
         ],
         protect=("mapping", "file"),
+        outputs=("restored_out",),
     ),
 }
 
